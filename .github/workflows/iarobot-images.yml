@@ -1,0 +1,77 @@
+name: iarobot images
+
+# Builds the api and ui images of the `iarobot` branch (upstream release + our
+# patches) for linux/amd64 and pushes them to GHCR, so the call server pulls
+# images instead of building them.
+#
+# Tags: `iarobot` (moving, branch head), `sha-<short>` and, for a tag like
+# `iarobot-1.53.0-1`, `1.53.0-1`. Deploys should pin the version or sha tag.
+
+on:
+  push:
+    branches: [iarobot]
+    tags: ["iarobot-*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  packages: write
+
+concurrency:
+  group: iarobot-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        service:
+          - name: dograh-api
+            dockerfile: api/Dockerfile
+          - name: dograh-ui
+            dockerfile: ui/Dockerfile
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@main
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - uses: actions/checkout@v4
+        with:
+          submodules: true
+
+      - uses: docker/setup-buildx-action@v3
+
+      - uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository_owner }}/${{ matrix.service.name }}
+          tags: |
+            type=raw,value=iarobot,enable=${{ github.ref == 'refs/heads/iarobot' }}
+            type=sha,prefix=sha-,format=short
+            type=match,pattern=iarobot-(.*),group=1
+
+      - uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: ${{ matrix.service.dockerfile }}
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+          cache-from: type=gha,scope=${{ matrix.service.name }}
+          cache-to: type=gha,mode=max,scope=${{ matrix.service.name }}
