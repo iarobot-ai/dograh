@@ -1,3 +1,4 @@
+import os
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
@@ -119,12 +120,23 @@ CALL_STATUS_CONTEXT_KEY = "call_status"
 # p50 1.4s / p90 4.0s / max 21.3s, so this cuts off the tail and nothing else.
 FINAL_EXTRACTION_TIMEOUT_SECONDS = 10.0
 INITIAL_AGENT_STARTUP_TIMEOUT_SECONDS = 20.0
+
+
+def _end_node_speech_start_timeout() -> float:
+    raw = os.getenv("END_NODE_SPEECH_START_TIMEOUT_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else 6.0
+    except ValueError:
+        value = 6.0
+    return value if value > 0 else 6.0
+
+
 # How long an end node's closing response gets to start reaching the caller.
 # A realtime session reconnected for the end node can stay silent (e.g. the
 # model already said goodbye alongside the transition call), and waiting for
 # the generic playback deadline leaves the caller in silence until they hang
 # up. Once started, the response still plays to completion.
-END_NODE_SPEECH_START_TIMEOUT_SECONDS = 6.0
+END_NODE_SPEECH_START_TIMEOUT_SECONDS = _end_node_speech_start_timeout()
 
 
 @dataclass(frozen=True)

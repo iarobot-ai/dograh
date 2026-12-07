@@ -55,6 +55,27 @@ API_PREFIX = "/api/v1"
 mcp_app = mcp.http_app(path="/", stateless_http=True)
 
 
+def _preload_call_modules():
+    """Import the realtime voice stack before serving.
+
+    Loaded lazily, it costs the first call after every restart several
+    seconds of silence (google.genai alone takes ~6 s on a small VM).
+    """
+    import importlib
+    import time
+
+    started = time.monotonic()
+    for module in (
+        "api.services.pipecat.service_factory",
+        "api.services.pipecat.realtime.gemini_live",
+    ):
+        try:
+            importlib.import_module(module)
+        except ImportError as exc:  # best effort: a call imports it again
+            logger.warning(f"Could not preload {module}: {exc}")
+    logger.info(f"Preloaded call modules in {time.monotonic() - started:.1f}s")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     async with mcp_app.lifespan(app):
@@ -90,6 +111,8 @@ async def lifespan(app: FastAPI):
         # Routes exceptions that escape tasks and timer callbacks; demotes one
         # known aioice teardown race and leaves everything else at ERROR.
         loop_exceptions.install()
+
+        _preload_call_modules()
 
         try:
             yield  # Run app
