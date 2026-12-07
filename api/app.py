@@ -73,6 +73,28 @@ def _preload_call_modules():
             importlib.import_module(module)
         except ImportError as exc:  # best effort: a call imports it again
             logger.warning(f"Could not preload {module}: {exc}")
+    # Build one throwaway realtime service so the imports it triggers lazily
+    # happen now, not while the first caller waits for the greeting.
+    try:
+        from types import SimpleNamespace
+
+        from api.services.configuration.registry import (
+            GoogleRealtimeLLMConfiguration,
+        )
+        from api.services.pipecat.service_factory import create_realtime_llm_service
+
+        create_realtime_llm_service(
+            SimpleNamespace(
+                realtime=GoogleRealtimeLLMConfiguration(
+                    api_key="warmup", model="warmup"
+                )
+            ),
+            SimpleNamespace(
+                transport_out_sample_rate=8000, transport_in_sample_rate=8000
+            ),
+        )
+    except Exception as exc:  # noqa: BLE001 - warm-up must never block startup
+        logger.warning(f"Realtime service warm-up skipped: {exc}")
     logger.info(f"Preloaded call modules in {time.monotonic() - started:.1f}s")
 
 
