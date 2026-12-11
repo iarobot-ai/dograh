@@ -1,3 +1,4 @@
+import math
 import os
 from copy import deepcopy
 from dataclasses import dataclass
@@ -137,6 +138,27 @@ def _end_node_speech_start_timeout() -> float:
 # the generic playback deadline leaves the caller in silence until they hang
 # up. Once started, the response still plays to completion.
 END_NODE_SPEECH_START_TIMEOUT_SECONDS = _end_node_speech_start_timeout()
+
+
+def _end_node_recent_speech_seconds() -> float:
+    raw = os.getenv("END_NODE_RECENT_SPEECH_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else 0.0
+    except ValueError:
+        logger.warning(f"Ignoring invalid END_NODE_RECENT_SPEECH_SECONDS={raw!r}")
+        return 0.0
+    return value if math.isfinite(value) and value > 0 else 0.0
+
+
+# Realtime models usually say goodbye and only then call the transition to an
+# end node. When the agent's audio reached the caller this recently, that speech
+# is the goodbye: the call ends once it has played instead of reconnecting the
+# model for a second one. 0 (the default) keeps the end node's own response.
+END_NODE_RECENT_SPEECH_SECONDS = _end_node_recent_speech_seconds()
+
+# How long the transport must stay quiet before audio already sent is
+# considered played out.
+_OUTPUT_QUIET_SECONDS = 0.4
 
 
 @dataclass(frozen=True)
@@ -539,11 +561,19 @@ class PipecatEngine:
                 await self.set_node(transition_to_node, origin_visit_id=agent.visit_id)
 
                 is_end_node = agent.workflow.nodes[transition_to_node].is_end
+                already_said_goodbye = is_end_node and self._agent_spoke_recently()
+                transition_started_at = asyncio.get_running_loop().time()
                 if is_end_node:
-                    # Register before the tool result can trigger generation.
-                    closing_speech = self.speech_playback.expect_response(
-                        source=agent.llm
-                    )
+                    if already_said_goodbye:
+                        logger.info(
+                            "Agent spoke right before the end node; ending the "
+                            "call once that speech has played"
+                        )
+                    else:
+                        # Register before the tool result can trigger generation.
+                        closing_speech = self.speech_playback.expect_response(
+                            source=agent.llm
+                        )
                     self._mute_pipeline = True
 
                 async def on_context_updated() -> None:
@@ -553,7 +583,12 @@ class PipecatEngine:
                         # model generation, and transport playback free to continue.
                         # EndFrame closes realtime sessions; transport draining
                         # alone cannot recover audio the model hasn't sent yet.
-                        await self._wait_for_closing_speech(closing_speech)
+                        if already_said_goodbye:
+                            await self._wait_for_output_quiet()
+                        else:
+                            await self._wait_for_closing_speech(
+                                closing_speech, since=transition_started_at
+                            )
                         if self.agent_can_act(agent):
                             await self.end_call_with_reason(
                                 EndTaskReason.END_CALL.value
@@ -563,6 +598,9 @@ class PipecatEngine:
 
                 properties = FunctionCallResultProperties(
                     on_context_updated=on_context_updated,
+                    # The goodbye was already said; a second one would only
+                    # delay the hangup.
+                    run_llm=False if already_said_goodbye else None,
                 )
 
                 # Call results callback from the pipecat framework
@@ -579,29 +617,72 @@ class PipecatEngine:
 
         return agent.bind_tool(self, transition_func, is_node_transition=True)
 
-    @staticmethod
-    async def _wait_for_closing_speech(speech: SpeechPlayback) -> None:
+    def _agent_spoke_recently(self) -> bool:
+        if END_NODE_RECENT_SPEECH_SECONDS <= 0:
+            return False
+        last = self.speech_playback.last_output_at
+        return (
+            last is not None
+            and asyncio.get_running_loop().time() - last
+            <= END_NODE_RECENT_SPEECH_SECONDS
+        )
+
+    def _output_since(self, since: float) -> bool:
+        last = self.speech_playback.last_output_at
+        return last is not None and last >= since
+
+    async def _wait_for_output_quiet(self) -> None:
+        """Return once no agent audio has reached the transport for a moment."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + END_NODE_SPEECH_START_TIMEOUT_SECONDS + 30
+        while loop.time() < deadline:
+            last = self.speech_playback.last_output_at
+            idle = loop.time() - last if last is not None else _OUTPUT_QUIET_SECONDS
+            if idle >= _OUTPUT_QUIET_SECONDS:
+                return
+            await asyncio.sleep(_OUTPUT_QUIET_SECONDS - idle)
+
+    async def _wait_for_closing_speech(
+        self, speech: SpeechPlayback, *, since: float | None = None
+    ) -> None:
         """Wait for an end node's response, unless it never starts.
 
         A response that has started is awaited until it finishes or hits its
         own playback deadline. One that has not started within
         ``END_NODE_SPEECH_START_TIMEOUT_SECONDS`` is given up on, so the call
-        ends gracefully instead of leaving the caller in silence.
+        ends gracefully instead of leaving the caller in silence. Audio that
+        reaches the caller after ``since`` without being attributed to the
+        response (a realtime provider can keep the previous response open
+        across the reconnect) also counts: the call ends once it has played.
         """
-        try:
-            await asyncio.wait_for(
-                speech.wait(), timeout=END_NODE_SPEECH_START_TIMEOUT_SECONDS
-            )
-            return
-        except TimeoutError:
-            pass
-        if not (speech.started or speech.has_output):
-            logger.warning(
-                f"End node produced no closing speech within "
-                f"{END_NODE_SPEECH_START_TIMEOUT_SECONDS}s; ending the call"
-            )
-            return
-        await speech.wait()
+        loop = asyncio.get_running_loop()
+        start_deadline = loop.time() + END_NODE_SPEECH_START_TIMEOUT_SECONDS
+        while not speech.done:
+            if speech.started or speech.has_output:
+                await speech.wait()
+                return
+            if since is not None and self._output_since(since):
+                waiters = [
+                    asyncio.ensure_future(speech.wait()),
+                    asyncio.ensure_future(self._wait_for_output_quiet()),
+                ]
+                try:
+                    await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+                finally:
+                    for waiter in waiters:
+                        waiter.cancel()
+                return
+            remaining = start_deadline - loop.time()
+            if remaining <= 0:
+                logger.warning(
+                    f"End node produced no closing speech within "
+                    f"{END_NODE_SPEECH_START_TIMEOUT_SECONDS}s; ending the call"
+                )
+                return
+            try:
+                await asyncio.wait_for(speech.wait(), timeout=min(remaining, 0.1))
+            except TimeoutError:
+                pass
 
     async def _register_transition_function_with_llm(
         self,

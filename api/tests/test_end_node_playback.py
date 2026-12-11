@@ -13,6 +13,7 @@ from pipecat.frames.frames import (
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    OutputAudioRawFrame,
     SpeechBoundaryFrame,
     TTSSpeakFrame,
     TTSStartedFrame,
@@ -228,3 +229,116 @@ def test_end_node_speech_start_timeout_reads_env(monkeypatch, raw, expected):
 
     monkeypatch.setenv("END_NODE_SPEECH_START_TIMEOUT_SECONDS", raw)
     assert _end_node_speech_start_timeout() == expected
+
+
+def agent_audio(engine):
+    """The transport writing a chunk of agent audio to the caller."""
+    engine.speech_playback.after_output(
+        None, OutputAudioRawFrame(audio=b"\0\0" * 160, sample_rate=8000, num_channels=1)
+    )
+
+
+@pytest.mark.asyncio
+async def test_recent_goodbye_ends_the_call_without_a_second_response(
+    engine, monkeypatch
+):
+    monkeypatch.setattr(
+        "api.services.workflow.pipecat_engine.END_NODE_RECENT_SPEECH_SECONDS", 2.5
+    )
+    agent_audio(engine)
+    transition = await engine._create_transition_func("move_to_end_call", "end")
+    result = AsyncMock()
+    await transition(SimpleNamespace(arguments={}, result_callback=result))
+    properties = result.await_args.kwargs["properties"]
+
+    assert properties.run_llm is False
+    assert not engine.speech_playback.pending
+    started = asyncio.get_running_loop().time()
+    await asyncio.wait_for(properties.on_context_updated(), timeout=1)
+    terminal = engine.call_worker.queue_frame.await_args.args[0]
+    assert isinstance(terminal, EndFrame)
+    assert terminal.reason == EndTaskReason.END_CALL.value
+    # Well before the 6 s start window: only the goodbye's own playout.
+    assert asyncio.get_running_loop().time() - started < 1
+
+
+@pytest.mark.asyncio
+async def test_recent_goodbye_still_playing_is_not_cut(engine, monkeypatch):
+    monkeypatch.setattr(
+        "api.services.workflow.pipecat_engine.END_NODE_RECENT_SPEECH_SECONDS", 2.5
+    )
+    agent_audio(engine)
+    transition = await engine._create_transition_func("move_to_end_call", "end")
+    result = AsyncMock()
+    await transition(SimpleNamespace(arguments={}, result_callback=result))
+    finishing = asyncio.create_task(
+        result.await_args.kwargs["properties"].on_context_updated()
+    )
+    try:
+        for _ in range(4):
+            await asyncio.sleep(0.2)
+            agent_audio(engine)
+            engine.call_worker.queue_frame.assert_not_awaited()
+        await asyncio.wait_for(finishing, timeout=1)
+        assert isinstance(engine.call_worker.queue_frame.await_args.args[0], EndFrame)
+    finally:
+        if not finishing.done():
+            finishing.cancel()
+            await asyncio.gather(finishing, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("window, spoke", [(0.0, True), (2.5, False), (0.01, True)])
+async def test_end_node_keeps_its_response_without_a_recent_goodbye(
+    engine, monkeypatch, window, spoke
+):
+    # Off by default, never spoke, or spoke longer ago than the window.
+    monkeypatch.setattr(
+        "api.services.workflow.pipecat_engine.END_NODE_RECENT_SPEECH_SECONDS", window
+    )
+    if spoke:
+        agent_audio(engine)
+        await asyncio.sleep(0.05)
+    transition = await engine._create_transition_func("move_to_end_call", "end")
+    result = AsyncMock()
+    await transition(SimpleNamespace(arguments={}, result_callback=result))
+    assert result.await_args.kwargs["properties"].run_llm is None
+    assert len(engine.speech_playback.pending) == 1
+
+
+@pytest.mark.asyncio
+async def test_unattributed_closing_audio_ends_the_call_once_played(
+    engine, monkeypatch
+):
+    # A realtime provider can keep the previous response open across the end
+    # node's reconnect, so its closing words never start the expected speech.
+    monkeypatch.setattr(
+        "api.services.workflow.pipecat_engine.END_NODE_SPEECH_START_TIMEOUT_SECONDS",
+        5,
+    )
+    finish = await transition_to_end(engine)
+    finishing = asyncio.create_task(finish())
+    try:
+        await asyncio.sleep(0.05)
+        agent_audio(engine)
+        await asyncio.sleep(0.1)
+        engine.call_worker.queue_frame.assert_not_awaited()
+        await asyncio.wait_for(finishing, timeout=1)
+        terminal = engine.call_worker.queue_frame.await_args.args[0]
+        assert isinstance(terminal, EndFrame)
+        assert terminal.reason == EndTaskReason.END_CALL.value
+    finally:
+        if not finishing.done():
+            finishing.cancel()
+            await asyncio.gather(finishing, return_exceptions=True)
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [("", 0.0), ("2.5", 2.5), ("abc", 0.0), ("0", 0.0), ("-1", 0.0), ("inf", 0.0)],
+)
+def test_end_node_recent_speech_reads_env(monkeypatch, raw, expected):
+    from api.services.workflow.pipecat_engine import _end_node_recent_speech_seconds
+
+    monkeypatch.setenv("END_NODE_RECENT_SPEECH_SECONDS", raw)
+    assert _end_node_recent_speech_seconds() == expected

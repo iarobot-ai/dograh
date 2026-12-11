@@ -177,6 +177,8 @@ class SpeechPlaybackTracker:
         self._response_sources: dict[FrameProcessor, str | None] = {}
         self._provider_responses: dict[tuple[FrameProcessor, str], str] = {}
         self._observers: list[SpeechPlaybackObserver] = []
+        # Loop time at which the transport last wrote agent audio, owned or not.
+        self.last_output_at: float | None = None
 
     def add_observer(self, observer: SpeechPlaybackObserver) -> None:
         """Subscribe a call-owned consumer to delivery facts."""
@@ -476,6 +478,7 @@ class SpeechPlaybackTracker:
             if boundary:
                 self.after_output(_processor, boundary)
         elif isinstance(frame, OutputAudioRawFrame) and frame.audio:
+            self.last_output_at = asyncio.get_running_loop().time()
             if isinstance(frame, (TTSAudioRawFrame, SpeechOutputAudioRawFrame)):
                 self.note_output(frame)
             elif self.greeting is None or self.greeting.done:
