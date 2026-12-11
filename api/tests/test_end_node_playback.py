@@ -307,21 +307,22 @@ async def test_end_node_keeps_its_response_without_a_recent_goodbye(
 
 
 @pytest.mark.asyncio
-async def test_unattributed_closing_audio_ends_the_call_once_played(
+async def test_unattributed_closing_audio_is_not_cut_when_the_window_closes(
     engine, monkeypatch
 ):
     # A realtime provider can keep the previous response open across the end
     # node's reconnect, so its closing words never start the expected speech.
     monkeypatch.setattr(
         "api.services.workflow.pipecat_engine.END_NODE_SPEECH_START_TIMEOUT_SECONDS",
-        5,
+        0.3,
     )
     finish = await transition_to_end(engine)
     finishing = asyncio.create_task(finish())
     try:
-        await asyncio.sleep(0.05)
-        agent_audio(engine)
-        await asyncio.sleep(0.1)
+        for _ in range(6):
+            await asyncio.sleep(0.1)
+            agent_audio(engine)
+        # The window closed at 0.3 s while that audio was still playing.
         engine.call_worker.queue_frame.assert_not_awaited()
         await asyncio.wait_for(finishing, timeout=1)
         terminal = engine.call_worker.queue_frame.await_args.args[0]
@@ -331,6 +332,55 @@ async def test_unattributed_closing_audio_ends_the_call_once_played(
         if not finishing.done():
             finishing.cancel()
             await asyncio.gather(finishing, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_transition_speech_then_a_pause_does_not_skip_the_end_node_response(
+    engine, monkeypatch
+):
+    monkeypatch.setattr(
+        "api.services.workflow.pipecat_engine.END_NODE_SPEECH_START_TIMEOUT_SECONDS",
+        2,
+    )
+    finish = await transition_to_end(engine)
+    finishing = asyncio.create_task(finish())
+    try:
+        # Transition speech (or the previous response's tail), then the
+        # reconnected model takes a moment to answer.
+        agent_audio(engine)
+        await asyncio.sleep(0.6)
+        engine.call_worker.queue_frame.assert_not_awaited()
+        engine.speech_playback.after_output(None, LLMFullResponseStartFrame())
+        engine.speech_playback.note_output()
+        await asyncio.sleep(0.6)
+        # A pause inside the response does not end the call either.
+        engine.call_worker.queue_frame.assert_not_awaited()
+        engine.speech_playback.after_output(None, LLMFullResponseEndFrame())
+        await asyncio.wait_for(finishing, timeout=1)
+        assert isinstance(engine.call_worker.queue_frame.await_args.args[0], EndFrame)
+    finally:
+        if not finishing.done():
+            finishing.cancel()
+            await asyncio.gather(finishing, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_caller_answer_after_the_agent_is_not_taken_as_a_goodbye(
+    engine, monkeypatch
+):
+    # Agent asked something, the caller said "no, gracias", and the model moves
+    # to the end node without speaking: the end node must still say goodbye.
+    monkeypatch.setattr(
+        "api.services.workflow.pipecat_engine.END_NODE_RECENT_SPEECH_SECONDS", 2.5
+    )
+    agent_audio(engine)
+    await asyncio.sleep(0.01)
+    engine.call_monitor._user_started()
+    transition = await engine._create_transition_func("move_to_end_call", "end")
+    result = AsyncMock()
+    await transition(SimpleNamespace(arguments={}, result_callback=result))
+    assert result.await_args.kwargs["properties"].run_llm is None
+    assert len(engine.speech_playback.pending) == 1
 
 
 @pytest.mark.parametrize(

@@ -621,14 +621,21 @@ class PipecatEngine:
         return agent.bind_tool(self, transition_func, is_node_transition=True)
 
     def _agent_spoke_recently(self) -> bool:
+        """Whether the agent's last words were spoken just now, after the caller's.
+
+        A caller turn after them means the agent is answering it with this
+        transition, not closing a goodbye it already said.
+        """
         if END_NODE_RECENT_SPEECH_SECONDS <= 0:
             return False
         last = self.speech_playback.last_output_at
-        return (
-            last is not None
-            and asyncio.get_running_loop().time() - last
-            <= END_NODE_RECENT_SPEECH_SECONDS
-        )
+        if (
+            last is None
+            or asyncio.get_running_loop().time() - last > END_NODE_RECENT_SPEECH_SECONDS
+        ):
+            return False
+        user_turn = getattr(self.call_monitor, "last_user_turn_started_at", None)
+        return not isinstance(user_turn, float) or user_turn < last
 
     def _output_since(self, since: float) -> bool:
         last = self.speech_playback.last_output_at
@@ -645,6 +652,22 @@ class PipecatEngine:
                 return
             await asyncio.sleep(_OUTPUT_QUIET_SECONDS - idle)
 
+    async def _wait_for_speech_or_quiet(self, speech: SpeechPlayback) -> None:
+        """Let unattributed audio play out, or the response if it starts."""
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + END_NODE_SPEECH_START_TIMEOUT_SECONDS + 30
+        while not speech.done and loop.time() < deadline:
+            if speech.started or speech.has_output:
+                await speech.wait()
+                return
+            last = self.speech_playback.last_output_at
+            if last is None or loop.time() - last >= _OUTPUT_QUIET_SECONDS:
+                return
+            try:
+                await asyncio.wait_for(speech.wait(), timeout=0.05)
+            except TimeoutError:
+                pass
+
     async def _wait_for_closing_speech(
         self, speech: SpeechPlayback, *, since: float | None = None
     ) -> None:
@@ -656,7 +679,9 @@ class PipecatEngine:
         ends gracefully instead of leaving the caller in silence. Audio that
         reaches the caller after ``since`` without being attributed to the
         response (a realtime provider can keep the previous response open
-        across the reconnect) also counts: the call ends once it has played.
+        across the reconnect) is not cut when that window closes: the call
+        ends once it has played. Before then it may be transition speech or
+        the previous response's tail, so it never ends the wait early.
         """
         loop = asyncio.get_running_loop()
         start_deadline = loop.time() + END_NODE_SPEECH_START_TIMEOUT_SECONDS
@@ -664,19 +689,11 @@ class PipecatEngine:
             if speech.started or speech.has_output:
                 await speech.wait()
                 return
-            if since is not None and self._output_since(since):
-                waiters = [
-                    asyncio.ensure_future(speech.wait()),
-                    asyncio.ensure_future(self._wait_for_output_quiet()),
-                ]
-                try:
-                    await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
-                finally:
-                    for waiter in waiters:
-                        waiter.cancel()
-                return
             remaining = start_deadline - loop.time()
             if remaining <= 0:
+                if since is not None and self._output_since(since):
+                    await self._wait_for_speech_or_quiet(speech)
+                    return
                 logger.warning(
                     f"End node produced no closing speech within "
                     f"{END_NODE_SPEECH_START_TIMEOUT_SECONDS}s; ending the call"

@@ -94,6 +94,8 @@ class CallMonitorProcessor(FrameProcessor):
         self._waiting_for_user = False
         self._user_turn_active = False
         self._response_during_user_turn = False
+        # Loop time the caller's latest accepted turn started.
+        self.last_user_turn_started_at: float | None = None
         self._bot_speaking = False
         self.user_aggregator = None
         self._playbacks: set[str] = set()
@@ -131,6 +133,7 @@ class CallMonitorProcessor(FrameProcessor):
             self.user_aggregator = None
 
     def _user_started(self, _aggregator=None, *_args) -> None:
+        self.last_user_turn_started_at = asyncio.get_running_loop().time()
         if self._greeting_finished():
             self._user_spoke_after_greeting = True
         if not self._user_turn_active:
