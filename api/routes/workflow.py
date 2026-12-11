@@ -1643,6 +1643,8 @@ async def hangup_workflow_run(
 
     The run is finalized by the usual ARI events (ChannelDestroyed while
     ringing, StasisEnd once connected), so its completion webhook still fires.
+    A channel ARI no longer knows means the call ended on its own and its run
+    is still finishing: that is already_ended, not a hangup.
     """
     run = await db_client.get_workflow_run(
         run_id, organization_id=user.selected_organization_id
@@ -1664,7 +1666,10 @@ async def hangup_workflow_run(
         raise HTTPException(status_code=409, detail="The call has not started yet")
 
     provider = await get_telephony_provider_for_run(run, user.selected_organization_id)
-    if not await provider.hangup_channel(channel_id):
+    result = await provider.hangup_channel(channel_id)
+    if result == "gone":
+        return {"workflow_run_id": run.id, "status": "already_ended"}
+    if result != "hung_up":
         raise HTTPException(status_code=502, detail="Could not hang up the call")
 
     logger.info(f"Hangup requested for workflow run {run.id} channel={channel_id}")

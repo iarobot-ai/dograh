@@ -44,7 +44,9 @@ def _run(**overrides) -> SimpleNamespace:
 
 
 def _hangup(run, provider=None):
-    provider = provider or SimpleNamespace(hangup_channel=AsyncMock(return_value=True))
+    provider = provider or SimpleNamespace(
+        hangup_channel=AsyncMock(return_value="hung_up")
+    )
     resolve = AsyncMock(return_value=provider)
     with (
         patch("api.routes.workflow.db_client") as db,
@@ -98,8 +100,17 @@ def test_run_without_an_ari_channel_is_a_conflict(run, detail):
     provider.hangup_channel.assert_not_awaited()
 
 
+def test_channel_already_gone_means_the_call_ended_on_its_own():
+    # The call just ended and its run is still finishing (is_completed false).
+    provider = SimpleNamespace(hangup_channel=AsyncMock(return_value="gone"))
+    response, _, _, _ = _hangup(_run(), provider)
+
+    assert response.status_code == 200
+    assert response.json() == {"workflow_run_id": RUN_ID, "status": "already_ended"}
+
+
 def test_failed_hangup_is_reported():
-    provider = SimpleNamespace(hangup_channel=AsyncMock(return_value=False))
+    provider = SimpleNamespace(hangup_channel=AsyncMock(return_value="failed"))
     response, _, _, _ = _hangup(_run(), provider)
 
     assert response.status_code == 502
@@ -123,9 +134,11 @@ def ari_provider(monkeypatch):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(("status", "gone"), [(204, True), (404, True), (500, False)])
-async def test_hangup_channel_reports_whether_the_channel_is_gone(
-    ari_provider, status, gone
+@pytest.mark.parametrize(
+    ("status", "result"), [(204, "hung_up"), (404, "gone"), (500, "failed")]
+)
+async def test_hangup_channel_says_what_happened_to_the_channel(
+    ari_provider, status, result
 ):
     calls = []
 
@@ -136,7 +149,7 @@ async def test_hangup_channel_reports_whether_the_channel_is_gone(
 
     ari_provider.session.delete.side_effect = delete
 
-    assert await ari_provider.provider.hangup_channel(CHANNEL_ID) is gone
+    assert await ari_provider.provider.hangup_channel(CHANNEL_ID) == result
     assert calls == [
         (
             f"http://asterisk.test:8088/ari/channels/{CHANNEL_ID}",

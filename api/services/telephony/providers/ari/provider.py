@@ -8,7 +8,7 @@ The ARI WebSocket event listener runs as a separate process (ari_manager.py).
 import asyncio
 import json
 import uuid
-from typing import TYPE_CHECKING, Any, Dict, List, Optional
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Optional
 from urllib.parse import urlparse
 
 import aiohttp
@@ -643,8 +643,10 @@ class ARIProvider(TelephonyProvider):
 
     # ======== ARI-SPECIFIC METHODS ========
 
-    async def hangup_channel(self, channel_id: str, reason: str = "normal") -> bool:
-        """Hang up an ARI channel. True once the channel is gone, already or now."""
+    async def hangup_channel(
+        self, channel_id: str, reason: str = "normal"
+    ) -> Literal["hung_up", "gone", "failed"]:
+        """Hang up an ARI channel; "gone" when ARI no longer knows it."""
         endpoint = f"{self.base_url}/channels/{channel_id}"
         params = {"reason_code": reason}
 
@@ -655,19 +657,18 @@ class ARIProvider(TelephonyProvider):
                 ) as response:
                     if response.status in (200, 204):
                         logger.info(f"[ARI] Channel {channel_id} hung up")
-                        return True
+                        return "hung_up"
                     if response.status == 404:
                         logger.info(f"[ARI] Channel {channel_id} was already gone")
-                        return True
-                    else:
-                        error = await response.text()
-                        logger.error(
-                            f"[ARI] Failed to hangup channel {channel_id}: {error}"
-                        )
-                        return False
+                        return "gone"
+                    error = await response.text()
+                    logger.error(
+                        f"[ARI] Failed to hangup channel {channel_id}: {error}"
+                    )
+                    return "failed"
         except Exception as e:
             logger.error(f"[ARI] Exception hanging up channel {channel_id}: {e}")
-            return False
+            return "failed"
 
     async def answer_channel(self, channel_id: str) -> bool:
         """Answer an ARI channel."""
