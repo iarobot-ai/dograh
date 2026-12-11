@@ -97,6 +97,7 @@ class GreetingController:
             | None
         ) = None
         self.on_background_turn: Callable[[dict], Awaitable[None]] | None = None
+        self.on_interrupted: Callable[[SpeechPlayback], None] | None = None
         self.get_log_context: Callable[[], dict] = dict
 
     def bind(self, user: LLMUserAggregator) -> None:
@@ -312,6 +313,8 @@ class GreetingController:
         if self.log_speech and speech.manage_text:
             task = asyncio.create_task(self.log_speech(speech))
             self._log_tasks.add(task)
+        if speech.outcome is PlaybackOutcome.INTERRUPTED and self.on_interrupted:
+            self.on_interrupted(speech)
         if self._user and speech.outcome is not PlaybackOutcome.CLOSED:
             # Serialize restoration with incoming caller frames, including when
             # the call is silent after playback.

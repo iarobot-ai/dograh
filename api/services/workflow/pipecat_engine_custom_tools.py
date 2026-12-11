@@ -436,13 +436,16 @@ class CustomToolManager:
                     PlaybackOutcome.CLOSED,
                 ):
                     await speech.wait()
+                    await self._engine.wait_for_agent_audio_to_reach_caller()
                     await self._engine.end_call_with_reason(
                         EndTaskReason.END_CALL.value,
                         abort_immediately=False,
                     )
                 else:
-                    # No message - end call immediately
-                    logger.info("Ending call immediately (no goodbye message)")
+                    # No tool message, but the model may have said goodbye
+                    # right before calling the tool: let that reach the caller.
+                    logger.info("Ending call once the agent's last audio has played")
+                    await self._engine.wait_for_agent_audio_to_reach_caller()
                     await self._engine.end_call_with_reason(
                         EndTaskReason.END_CALL.value, abort_immediately=True
                     )

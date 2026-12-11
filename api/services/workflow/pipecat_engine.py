@@ -23,6 +23,7 @@ from pipecat.frames.frames import (
     CancelFrame,
     EndFrame,
     FunctionCallResultProperties,
+    LLMMessagesAppendFrame,
     SpeechBoundaryFrame,
 )
 from pipecat.pipeline.worker import PipelineWorker
@@ -172,6 +173,28 @@ def _end_node_playout_tail() -> float:
 # jitter buffer before the caller hears it; hanging up right away cut the last
 # word of the goodbye. Counted from the agent's last written audio.
 END_NODE_PLAYOUT_TAIL_SECONDS = _end_node_playout_tail()
+
+def _greeting_recovery_seconds() -> float:
+    raw = os.getenv("GREETING_RECOVERY_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else 2.5
+    except ValueError:
+        logger.warning(f"Ignoring invalid GREETING_RECOVERY_SECONDS={raw!r}")
+        return 2.5
+    return value if math.isfinite(value) and value >= 0 else 2.5
+
+
+# A realtime model that stops its greeting for the caller's "¿Hola?" sometimes
+# never answers it, and the response deadline is 35 s: the caller hangs up on
+# silence first. After this much quiet from both sides, ask it to answer.
+# 0 turns the recovery off.
+GREETING_RECOVERY_SECONDS = _greeting_recovery_seconds()
+
+_GREETING_RECOVERY_PROMPT = (
+    "The caller spoke over your greeting and is waiting for you. Reply now: "
+    "greet them again briefly and carry on with the conversation, in the "
+    "language you have been using."
+)
 
 # How long the transport must stay quiet before audio already sent is
 # considered played out.
@@ -325,6 +348,9 @@ class PipecatEngine:
                 and self.answer_supervisor.awaiting_screening_pickup
             ),
         )
+
+        self.greeting.on_interrupted = self._on_greeting_interrupted
+        self._greeting_recovery_task: asyncio.Task | None = None
 
         # Tracks whether the bot is currently speaking (for allow_interrupt logic)
         self._bot_is_speaking: bool = False
@@ -2151,6 +2177,53 @@ class PipecatEngine:
         """Stop screening playback before greeting the human who picked up."""
         await self._answer_user_aggregator.broadcast_interruption()
         return await self.drain_call_pipeline()
+
+    def _on_greeting_interrupted(self, _speech: SpeechPlayback) -> None:
+        if not self._is_realtime or GREETING_RECOVERY_SECONDS <= 0:
+            return
+        if self._greeting_recovery_task and not self._greeting_recovery_task.done():
+            return
+        self._greeting_recovery_task = asyncio.get_running_loop().create_task(
+            self._recover_interrupted_greeting()
+        )
+
+    async def _recover_interrupted_greeting(self) -> None:
+        """Ask a realtime model that went quiet after the caller cut its greeting to reply."""
+        loop = asyncio.get_running_loop()
+        interrupted_at = quiet_since = loop.time()
+        while True:
+            await asyncio.sleep(0.1)
+            if self._mute_pipeline or self.transfer_in_progress:
+                return
+            last = self.speech_playback.last_output_at
+            if last is not None and last > interrupted_at + _OUTPUT_QUIET_SECONDS:
+                return
+            aggregator = self.call_monitor.user_aggregator
+            if aggregator is None:
+                return
+            llm = self.active_agent.llm
+            if (
+                aggregator.user_turn_controller.has_active_user_turn
+                or getattr(llm, "_bot_is_responding", False)
+            ):
+                quiet_since = loop.time()
+                continue
+            if loop.time() - quiet_since >= GREETING_RECOVERY_SECONDS:
+                break
+        logger.info(
+            "Agent stayed quiet after the caller interrupted the greeting; "
+            "asking it to reply"
+        )
+        await aggregator.push_frame(
+            LLMMessagesAppendFrame(
+                [{"role": "user", "content": _GREETING_RECOVERY_PROMPT}], run_llm=True
+            )
+        )
+
+    async def wait_for_agent_audio_to_reach_caller(self) -> None:
+        """Return once the agent's last audio has been written and heard."""
+        await self._wait_for_output_quiet()
+        await self._wait_for_playout_tail()
 
     async def _on_user_idle(self, attempt: int) -> None:
         await engine_callbacks.handle_user_idle(
