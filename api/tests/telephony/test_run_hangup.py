@@ -153,7 +153,7 @@ async def test_hangup_channel_says_what_happened_to_the_channel(
     assert calls == [
         (
             f"http://asterisk.test:8088/ari/channels/{CHANNEL_ID}",
-            {"reason_code": "normal"},
+            {"reason": "normal"},
         )
     ]
 
@@ -187,7 +187,7 @@ async def test_hanging_up_while_ringing_finalizes_the_run_as_canceled(monkeypatc
     process_status = AsyncMock()
     monkeypatch.setattr(ari_manager, "_process_status_update", process_status)
 
-    # What Asterisk sends after DELETE /channels/{id} with reason_code=normal.
+    # What Asterisk sends after DELETE /channels/{id} with reason=normal.
     await connection._release_destroyed_channel(
         CHANNEL_ID, 16, "Normal Clearing", entered_stasis=False
     )

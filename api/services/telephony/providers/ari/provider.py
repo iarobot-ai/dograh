@@ -657,7 +657,8 @@ class ARIProvider(TelephonyProvider):
     ) -> Literal["hung_up", "gone", "failed"]:
         """Hang up an ARI channel; "gone" when ARI no longer knows it."""
         endpoint = f"{self.base_url}/channels/{channel_id}"
-        params = {"reason_code": reason}
+        # ARI takes a cause name in "reason"; "reason_code" wants a numeric cause.
+        params = {"reason": reason}
 
         try:
             async with aiohttp.ClientSession() as session:
