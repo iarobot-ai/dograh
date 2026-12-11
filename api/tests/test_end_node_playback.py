@@ -46,6 +46,14 @@ def engine(three_node_workflow_no_variable_extraction):
     return engine
 
 
+@pytest.fixture(autouse=True)
+def no_playout_tail(monkeypatch):
+    # The tail is its own test; elsewhere it would only slow the waits down.
+    monkeypatch.setattr(
+        "api.services.workflow.pipecat_engine.END_NODE_PLAYOUT_TAIL_SECONDS", 0.0
+    )
+
+
 async def transition_to_end(engine):
     transition = await engine._create_transition_func("move_to_end_call", "end")
     result = AsyncMock()
@@ -431,3 +439,45 @@ def test_end_node_recent_speech_reads_env(monkeypatch, raw, expected):
 
     monkeypatch.setenv("END_NODE_RECENT_SPEECH_SECONDS", raw)
     assert _end_node_recent_speech_seconds() == expected
+
+
+@pytest.mark.asyncio
+async def test_goodbye_reaches_the_caller_before_the_hangup(engine, monkeypatch):
+    # Written audio still crosses the trunk and the carrier's jitter buffer:
+    # hanging up as soon as the goodbye is written cut its last word.
+    monkeypatch.setattr(
+        "api.services.workflow.pipecat_engine.END_NODE_PLAYOUT_TAIL_SECONDS", 0.3
+    )
+    finish = await transition_to_end(engine)
+    engine.speech_playback.after_output(None, LLMFullResponseStartFrame())
+    agent_audio(engine)
+    engine.speech_playback.after_output(None, LLMFullResponseEndFrame())
+    written = asyncio.get_running_loop().time()
+
+    await asyncio.wait_for(finish(), timeout=1)
+
+    assert asyncio.get_running_loop().time() - written >= 0.3
+    assert isinstance(engine.call_worker.queue_frame.await_args.args[0], EndFrame)
+
+
+@pytest.mark.asyncio
+async def test_playout_tail_does_not_delay_a_call_already_quiet(engine, monkeypatch):
+    monkeypatch.setattr(
+        "api.services.workflow.pipecat_engine.END_NODE_PLAYOUT_TAIL_SECONDS", 0.3
+    )
+    engine.speech_playback.last_output_at = asyncio.get_running_loop().time() - 5
+    started = asyncio.get_running_loop().time()
+
+    await engine._wait_for_playout_tail()
+
+    assert asyncio.get_running_loop().time() - started < 0.05
+
+
+@pytest.mark.parametrize(
+    "raw, expected", [("", 0.8), ("1.5", 1.5), ("0", 0.0), ("-1", 0.8), ("x", 0.8)]
+)
+def test_end_node_playout_tail_reads_env(monkeypatch, raw, expected):
+    from api.services.workflow.pipecat_engine import _end_node_playout_tail
+
+    monkeypatch.setenv("END_NODE_PLAYOUT_TAIL_SECONDS", raw)
+    assert _end_node_playout_tail() == expected

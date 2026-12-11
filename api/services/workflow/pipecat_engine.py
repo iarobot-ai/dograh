@@ -156,6 +156,23 @@ def _end_node_recent_speech_seconds() -> float:
 # model for a second one. 0 (the default) keeps the end node's own response.
 END_NODE_RECENT_SPEECH_SECONDS = _end_node_recent_speech_seconds()
 
+
+
+def _end_node_playout_tail() -> float:
+    raw = os.getenv("END_NODE_PLAYOUT_TAIL_SECONDS", "").strip()
+    try:
+        value = float(raw) if raw else 0.8
+    except ValueError:
+        logger.warning(f"Ignoring invalid END_NODE_PLAYOUT_TAIL_SECONDS={raw!r}")
+        return 0.8
+    return value if math.isfinite(value) and value >= 0 else 0.8
+
+
+# Audio the transport has written still crosses the trunk and the carrier's
+# jitter buffer before the caller hears it; hanging up right away cut the last
+# word of the goodbye. Counted from the agent's last written audio.
+END_NODE_PLAYOUT_TAIL_SECONDS = _end_node_playout_tail()
+
 # How long the transport must stay quiet before audio already sent is
 # considered played out.
 _OUTPUT_QUIET_SECONDS = 0.4
@@ -592,6 +609,7 @@ class PipecatEngine:
                             await self._wait_for_closing_speech(
                                 closing_speech, since=transition_started_at
                             )
+                        await self._wait_for_playout_tail()
                         if self.agent_can_act(agent):
                             await self.end_call_with_reason(
                                 EndTaskReason.END_CALL.value
@@ -636,6 +654,15 @@ class PipecatEngine:
             return False
         user_turn = getattr(self.call_monitor, "last_user_turn_started_at", None)
         return not isinstance(user_turn, float) or user_turn < last
+
+    async def _wait_for_playout_tail(self) -> None:
+        """Let the last written audio reach the caller before hanging up."""
+        last = self.speech_playback.last_output_at
+        if last is None:
+            return
+        remaining = last + END_NODE_PLAYOUT_TAIL_SECONDS - asyncio.get_running_loop().time()
+        if remaining > 0:
+            await asyncio.sleep(remaining)
 
     def _output_since(self, since: float) -> bool:
         last = self.speech_playback.last_output_at
