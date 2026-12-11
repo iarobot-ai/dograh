@@ -262,6 +262,45 @@ async def test_recent_goodbye_ends_the_call_without_a_second_response(
     assert asyncio.get_running_loop().time() - started < 1
 
 
+def ambient_only(engine):
+    """The transport writing its ambient-noise mixer while the agent is quiet."""
+    frame = OutputAudioRawFrame(
+        audio=b"\x05\x00" * 160, sample_rate=8000, num_channels=1
+    )
+    frame.unmixed_audio = b"\0\0" * 160
+    engine.speech_playback.after_output(None, frame)
+
+
+@pytest.mark.asyncio
+async def test_goodbye_ends_the_call_while_ambient_noise_keeps_playing(
+    engine, monkeypatch
+):
+    # With ambient noise on, the transport writes audio every 20 ms even when
+    # the agent is silent; that must not keep the call open forever.
+    monkeypatch.setattr(
+        "api.services.workflow.pipecat_engine.END_NODE_RECENT_SPEECH_SECONDS", 2.5
+    )
+    agent_audio(engine)
+    transition = await engine._create_transition_func("move_to_end_call", "end")
+    result = AsyncMock()
+    await transition(SimpleNamespace(arguments={}, result_callback=result))
+    properties = result.await_args.kwargs["properties"]
+    assert properties.run_llm is False
+
+    async def ambient():
+        while True:
+            ambient_only(engine)
+            await asyncio.sleep(0.02)
+
+    noise = asyncio.create_task(ambient())
+    try:
+        await asyncio.wait_for(properties.on_context_updated(), timeout=1.5)
+    finally:
+        noise.cancel()
+        await asyncio.gather(noise, return_exceptions=True)
+    assert isinstance(engine.call_worker.queue_frame.await_args.args[0], EndFrame)
+
+
 @pytest.mark.asyncio
 async def test_recent_goodbye_still_playing_is_not_cut(engine, monkeypatch):
     monkeypatch.setattr(

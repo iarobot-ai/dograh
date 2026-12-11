@@ -223,6 +223,21 @@ async def test_without_the_flag_or_routing_nothing_is_set_up_while_ringing(
     assert await prewarm.for_caller(result.call_id) is None
 
 
+def test_stored_ari_configuration_reaches_the_provider_with_its_ws_client():
+    from api.services.telephony.providers.ari import _config_loader
+
+    config = _config_loader(
+        {
+            "ari_endpoint": "http://asterisk.test:8088",
+            "app_name": "dograh",
+            "app_password": "secret",
+            "ws_client_name": "dograh_ws",
+        }
+    )
+
+    assert provider_module.ARIProvider(config).ws_client_name == "dograh_ws"
+
+
 # --- Answer, no answer and lost media in the ARI manager -----------------
 
 

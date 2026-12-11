@@ -159,6 +159,18 @@ class SpeechPlayback:
         return concatenate_aggregated_text(parts)
 
 
+def _is_idle_mixer_audio(frame: OutputAudioRawFrame) -> bool:
+    """Whether the transport wrote only its mixer (ambient noise) over silence.
+
+    With a mixer the transport keeps writing such frames while the agent is
+    quiet, so they never mean the agent is speaking.
+    """
+    unmixed = getattr(frame, "unmixed_audio", None)
+    return (
+        type(frame) is OutputAudioRawFrame and unmixed is not None and not any(unmixed)
+    )
+
+
 class SpeechPlaybackTracker:
     """Resolve speech at output boundaries and release every request's own mute."""
 
@@ -478,7 +490,8 @@ class SpeechPlaybackTracker:
             if boundary:
                 self.after_output(_processor, boundary)
         elif isinstance(frame, OutputAudioRawFrame) and frame.audio:
-            self.last_output_at = asyncio.get_running_loop().time()
+            if not _is_idle_mixer_audio(frame):
+                self.last_output_at = asyncio.get_running_loop().time()
             if isinstance(frame, (TTSAudioRawFrame, SpeechOutputAudioRawFrame)):
                 self.note_output(frame)
             elif self.greeting is None or self.greeting.done:

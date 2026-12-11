@@ -74,6 +74,8 @@ def _config_loader(value: Dict[str, Any]) -> Dict[str, Any]:
         # app_name, which is what they told Asterisk to use.
         "stasis_app_name": value.get("stasis_app_name") or value.get("app_name"),
         "dial_string_template": value.get("dial_string_template"),
+        # Lets the provider set a call's media up while the phone rings.
+        "ws_client_name": value.get("ws_client_name"),
         "external_pbx": value.get("external_pbx"),
         "from_numbers": value.get("from_numbers", []),
     }
