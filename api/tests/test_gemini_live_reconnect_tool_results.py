@@ -8,9 +8,11 @@ from google.genai.types import LiveServerContent, LiveServerMessage
 from pipecat.frames.frames import (
     BotStoppedSpeakingFrame,
     EndFrame,
+    LLMFullResponseEndFrame,
     NodeTransitionStartedFrame,
     TranscriptionFrame,
     TTSSpeakFrame,
+    TTSStoppedFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
@@ -428,6 +430,32 @@ async def test_node_transition_releases_deferred_end_frame_instead_of_reconnecti
     assert service._awaiting_node_transition_context is False
     assert service._node_transition_context_received is False
     assert service._node_transition_context_seed_started is False
+
+
+@pytest.mark.asyncio
+async def test_node_transition_closes_the_reply_the_old_session_left_open():
+    # The transition ran at playback stop, before Gemini's turn_complete. The
+    # old session never sends it, so a later EndFrame (an end node that says
+    # nothing more) must not wait for it.
+    service = _make_service()
+    service._session = _FakeSession()
+    service._connect = AsyncMock()
+    service.push_frame = AsyncMock()
+    service._bot_is_responding = True
+
+    await service._reconnect_for_node_transition()
+
+    assert service._bot_is_responding is False
+    pushed = [type(call.args[0]) for call in service.push_frame.await_args_list]
+    assert pushed == [TTSStoppedFrame, LLMFullResponseEndFrame]
+    service._connect.assert_awaited_once_with(session_resumption_handle=None)
+
+    service.queue_frame = AsyncMock()
+    service._create_end_frame_deferral_timeout = MagicMock()
+    end_frame = EndFrame(reason="end_call")
+    await service.process_frame(end_frame, FrameDirection.DOWNSTREAM)
+    assert service._end_frame_pending_bot_turn_finished is None
+    service._create_end_frame_deferral_timeout.assert_not_called()
 
 
 @pytest.mark.asyncio

@@ -228,6 +228,14 @@ class DograhGeminiLiveLLMService(RealtimeConversationMixin, GeminiLiveLLMService
             ``False`` when a deferred :class:`EndFrame` was released instead.
         """
         await self._disconnect(preserve_pending_end_frame=True)
+        # A transition runs once playback stops, before Gemini closes the reply
+        # (its turn stays open until the tool result), and the old session
+        # never will. Close it here, or an EndFrame waits out its timeout.
+        if await self._end_cut_off_bot_turn():
+            logger.info(
+                "Releasing deferred EndFrame instead of reconnecting Gemini service"
+            )
+            return False
         if not self._end_frame_pending_bot_turn_finished:
             return True
 
