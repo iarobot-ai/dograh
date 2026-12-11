@@ -250,6 +250,9 @@ class PipecatEngine:
         self._call_dispositions = tuple(call_dispositions or ())
         self._initialized = False
         self._call_disposed = False
+        # Set for a call that never connected (prepared while ringing, then not
+        # answered): there is no conversation to extract an outcome from.
+        self.never_connected = False
         self._shutdown_task: asyncio.Task | None = None
         self._initial_agent_startup: asyncio.Task[bool] | None = None
         self._gathered_context: dict = {}
@@ -1819,7 +1822,9 @@ class PipecatEngine:
         # mapping-less view of a run is read from.
         self.record_call_tags([call_disposition])
 
-        if self._defer_final_extraction:
+        if self.never_connected:
+            pass
+        elif self._defer_final_extraction:
             await self._defer_terminal_extraction(
                 call_status, should_extract_disposition
             )

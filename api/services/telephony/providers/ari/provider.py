@@ -5,6 +5,7 @@ Uses ARI REST API to originate calls into a Stasis application.
 The ARI WebSocket event listener runs as a separate process (ari_manager.py).
 """
 
+import asyncio
 import json
 import uuid
 from typing import TYPE_CHECKING, Any, Dict, List, Optional
@@ -23,6 +24,7 @@ from api.services.telephony.base import (
     ProviderSyncResult,
     TelephonyProvider,
 )
+from api.services.telephony.providers.ari import prewarm
 from api.services.telephony.providers.ari.channel_registry import (
     register_channel,
     unregister_channel,
@@ -32,6 +34,9 @@ from api.services.telephony.providers.ari.dial_string import (
     build_dial_string,
 )
 from api.services.telephony.providers.ari.external_pbx import create_adapter
+
+# Media set up while ringing outlives the request that originated the call.
+_background_tasks: set[asyncio.Task] = set()
 
 if TYPE_CHECKING:
     from fastapi import WebSocket
@@ -71,6 +76,7 @@ class ARIProvider(TelephonyProvider):
         self.app_name = config.get("app_name", "")
         self.app_password = config.get("app_password", "")
         self.stasis_app_name = config.get("stasis_app_name") or self.app_name
+        self.ws_client_name = config.get("ws_client_name", "")
         self.dial_string_template = (
             config.get("dial_string_template") or DEFAULT_DIAL_STRING_TEMPLATE
         )
@@ -140,11 +146,25 @@ class ARIProvider(TelephonyProvider):
             f"via app={self.stasis_app_name}, workflow_run_id={workflow_run_id}"
         )
 
+        workflow_id = kwargs.get("workflow_id")
+        organization_id = kwargs.get("organization_id")
+        ringing_call = None
+        if (
+            prewarm.prewarm_enabled()
+            and self.ws_client_name
+            and workflow_run_id is not None
+            and workflow_id
+            and organization_id is not None
+        ):
+            ringing_call = prewarm.PrewarmedCall.new(channel_id, workflow_run_id)
+
         async with aiohttp.ClientSession() as session:
             # Asterisk can destroy a rejected/busy channel before this POST
             # returns, without ever entering Stasis. Publish our chosen ID
             # first so the manager can resolve even that earliest event.
             await register_channel(channel_id, workflow_run_id)
+            if ringing_call is not None:
+                ringing_call = await self._register_ringing_call(ringing_call)
             async with session.post(
                 endpoint,
                 params=params,
@@ -154,6 +174,8 @@ class ARIProvider(TelephonyProvider):
 
                 if response.status != 200:
                     await unregister_channel(channel_id)
+                    if ringing_call is not None:
+                        await prewarm.forget(ringing_call)
                     raise HTTPException(
                         status_code=response.status,
                         detail=f"Failed to create ARI channel: {response_text}",
@@ -166,6 +188,21 @@ class ARIProvider(TelephonyProvider):
                     f"state={response_data.get('state')}"
                 )
 
+                if ringing_call is not None:
+                    task = asyncio.create_task(
+                        prewarm.start_external_media(
+                            ringing_call,
+                            base_url=self.base_url,
+                            auth=self._get_auth(),
+                            stasis_app_name=self.stasis_app_name,
+                            ws_client_name=self.ws_client_name,
+                            workflow_id=workflow_id,
+                            organization_id=organization_id,
+                        )
+                    )
+                    _background_tasks.add(task)
+                    task.add_done_callback(_background_tasks.discard)
+
                 return CallInitiationResult(
                     call_id=channel_id,
                     status=response_data.get("state", "created"),
@@ -176,6 +213,21 @@ class ARIProvider(TelephonyProvider):
                     },
                     raw_response=response_data,
                 )
+
+    @staticmethod
+    async def _register_ringing_call(
+        call: "prewarm.PrewarmedCall",
+    ) -> Optional["prewarm.PrewarmedCall"]:
+        """Record the call's ringing state, or fall back to setup on answer."""
+        try:
+            await prewarm.register(call)
+            return call
+        except Exception as e:
+            logger.warning(
+                f"[ARI] Could not record ringing state for run "
+                f"{call.workflow_run_id}: {e}; media will be set up on answer"
+            )
+            return None
 
     async def get_call_status(self, call_id: str) -> Dict[str, Any]:
         """Get channel status from ARI."""
@@ -288,18 +340,37 @@ class ARIProvider(TelephonyProvider):
         """
         from api.services.pipecat.run_pipeline import run_pipeline_telephony
 
-        # Get channel_id from workflow run context
-        workflow_run = await db_client.get_workflow_run(
-            workflow_run_id, organization_id=organization_id
-        )
-        channel_id = ""
-        if workflow_run and workflow_run.gathered_context:
-            channel_id = workflow_run.gathered_context.get("call_id", "")
+        ring_gate = None
+        prewarm_ext = websocket.query_params.get(prewarm.PREWARM_QUERY_PARAM)
+        if prewarm_ext:
+            ringing_call = await prewarm.call_for_media(workflow_run_id, prewarm_ext)
+            if ringing_call is None:
+                # The call was answered on a replacement channel, or is over.
+                logger.info(
+                    f"[ARI] Media channel {prewarm_ext} set up while ringing is no "
+                    f"longer wanted for run {workflow_run_id}; closing it"
+                )
+                await websocket.close(code=1000, reason="superseded")
+                return
+            ring_gate = prewarm.RingGate(ringing_call)
+            channel_id = ringing_call.caller_channel_id
+        else:
+            # Get channel_id from workflow run context
+            workflow_run = await db_client.get_workflow_run(
+                workflow_run_id, organization_id=organization_id
+            )
+            channel_id = ""
+            if workflow_run and workflow_run.gathered_context:
+                channel_id = workflow_run.gathered_context.get("call_id", "")
 
         logger.info(
-            f"[ARI] Starting pipeline for workflow_run {workflow_run_id}, channel={channel_id}"
+            f"[ARI] Starting pipeline for workflow_run {workflow_run_id}, "
+            f"channel={channel_id}{' while ringing' if ring_gate else ''}"
         )
 
+        transport_kwargs = {"channel_id": channel_id}
+        if ring_gate is not None:
+            transport_kwargs["ring_gate"] = ring_gate
         await run_pipeline_telephony(
             websocket,
             provider_name=self.PROVIDER_NAME,
@@ -307,7 +378,8 @@ class ARIProvider(TelephonyProvider):
             workflow_run_id=workflow_run_id,
             organization_id=organization_id,
             call_id=channel_id,
-            transport_kwargs={"channel_id": channel_id},
+            transport_kwargs=transport_kwargs,
+            ring_gate=ring_gate,
         )
 
     # ======== INBOUND CALL METHODS ========

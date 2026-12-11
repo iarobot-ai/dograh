@@ -338,8 +338,14 @@ async def run_pipeline_telephony(
     organization_id: int,
     call_id: str,
     transport_kwargs: dict,
+    ring_gate=None,
 ) -> None:
-    """Run a pipeline for any telephony provider."""
+    """Run a pipeline for any telephony provider.
+
+    ``ring_gate`` is set when the media connected while the callee's phone was
+    still ringing: the pipeline is built and its model connected now, and the
+    conversation waits at the gate until the call is answered.
+    """
     # Register before any async setup so deploy drains see calls that are still
     # resolving DB/config/transport state.
     register_worker_active_call(workflow_run_id)
@@ -352,6 +358,7 @@ async def run_pipeline_telephony(
             organization_id=organization_id,
             call_id=call_id,
             transport_kwargs=transport_kwargs,
+            ring_gate=ring_gate,
         )
     finally:
         try:
@@ -369,6 +376,7 @@ async def _run_pipeline_telephony_impl(
     organization_id: int,
     call_id: str,
     transport_kwargs: dict,
+    ring_gate=None,
 ) -> None:
     """Run a pipeline for any telephony provider.
 
@@ -424,7 +432,11 @@ async def _run_pipeline_telephony_impl(
     # only starts on answer, so a terminal run here is an answered call whose
     # hangup callback won the race, and pipeline finalization is what records
     # its outcome and fires its webhooks.
-    if await db_client.mark_workflow_run_running(workflow_run_id, organization_id):
+    # A ringing call is marked once it is answered; until then it must stay
+    # 'initialized' so an unanswered call is finalized as such.
+    if ring_gate is None and await db_client.mark_workflow_run_running(
+        workflow_run_id, organization_id
+    ):
         logger.info(
             f"[run {workflow_run_id}] Set workflow run state to 'running' for {provider_name} provider"
         )
@@ -476,6 +488,7 @@ async def _run_pipeline_telephony_impl(
             resolved_user_config=user_config,
             organization_id=organization_id,
             provider_call_id=call_id,
+            ring_gate=ring_gate,
         )
     except Exception as e:
         # Closest layer to the failure and the only one with the traceback, so
@@ -648,6 +661,7 @@ async def _run_pipeline_impl(
     resolved_user_config=None,
     organization_id: int | None = None,
     provider_call_id: str | None = None,
+    ring_gate=None,
 ) -> None:
     """
     Run the pipeline with the given transport and configuration
@@ -1331,6 +1345,7 @@ async def _run_pipeline_impl(
         integration_runtime_sessions=integration_runtime_sessions,
         call_events_session=call_events_session,
         include_transcript_end_timestamps=include_transcript_end_timestamps,
+        ring_gate=ring_gate,
     )
 
     register_audio_data_handler(audio_buffer, workflow_run_id, in_memory_audio_buffer)

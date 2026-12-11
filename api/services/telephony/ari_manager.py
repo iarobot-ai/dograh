@@ -44,7 +44,7 @@ from api.services.organization_preferences import external_pbx_integrations_enab
 from api.services.quota_service import authorize_workflow_run_start
 from api.services.telephony import ws_auth
 from api.services.telephony.call_transfer_manager import get_call_transfer_manager
-from api.services.telephony.providers.ari import channel_registry
+from api.services.telephony.providers.ari import channel_registry, prewarm
 from api.services.telephony.providers.ari.external_pbx import create_adapter
 from api.services.telephony.status_processor import (
     StatusCallbackRequest,
@@ -61,10 +61,13 @@ from api.services.workflow_run_failure import mark_workflow_run_failed
 # Shared with the originating side, which writes the mapping before the
 # channel can possibly enter Stasis.
 _CHANNEL_KEY_PREFIX = channel_registry.CHANNEL_KEY_PREFIX
-_EXT_CHANNEL_KEY_PREFIX = "ari:ext_channel:"
+_EXT_CHANNEL_KEY_PREFIX = prewarm.EXT_CHANNEL_KEY_PREFIX
 _PENDING_BRIDGE_PREFIX = "ari:pending_bridge:"
 _CHANNEL_KEY_TTL = channel_registry.CHANNEL_KEY_TTL
 _PENDING_BRIDGE_TTL = 300  # 5 min safety expiry for bridge-pending state
+# How long an answered call waits for media set up while it rang to reach
+# Stasis before that media is replaced by media created on answer.
+_PREWARM_BRIDGE_GRACE_SECONDS = 3.0
 
 # Auto-deactivation policy.
 #
@@ -221,6 +224,8 @@ class ARIConnection:
         ext_channel_id: str,
         caller_channel_id: str,
         workflow_run_id: str,
+        *,
+        prewarmed: bool = False,
     ):
         """Store the bridge context to be consumed when ext media enters Stasis."""
         r = await self._get_redis()
@@ -230,6 +235,7 @@ class ARIConnection:
                 {
                     "caller_channel_id": caller_channel_id,
                     "workflow_run_id": workflow_run_id,
+                    "prewarmed": prewarmed,
                 }
             ),
             ex=_PENDING_BRIDGE_TTL,
@@ -565,6 +571,15 @@ class ARIConnection:
                     )
                     return
 
+                ringing_call = await self._ringing_call(caller_channel_id=channel_id)
+                if ringing_call is not None:
+                    asyncio.create_task(
+                        self._answer_prewarmed_call(
+                            channel_id, ringing_call, workflow_id
+                        )
+                    )
+                    return
+
                 # Start pipeline connection in background task
                 asyncio.create_task(
                     self._handle_stasis_start(
@@ -641,6 +656,8 @@ class ARIConnection:
         entered_stasis: bool = False,
     ) -> None:
         """Finalize unconnected calls and release destroyed channels' slots."""
+        if not entered_stasis:
+            await self._discard_prewarmed_media(channel_id)
         lock = self._destroyed_channel_locks.setdefault(channel_id, asyncio.Lock())
         try:
             async with lock:
@@ -824,33 +841,14 @@ class ARIConnection:
         """
         # v() appends URI query params to the websocket_client.conf URL
         # e.g. wss://api.dograh.com/ws/ari?workflow_id=1&organization_id=2&workflow_run_id=3
-        vparams = (
-            f"workflow_id={workflow_id},"
-            f"organization_id={self.organization_id},"
-            f"workflow_run_id={workflow_run_id}"
+        params = prewarm.external_media_params(
+            stasis_app_name=self.stasis_app_name,
+            ws_client_name=self.ws_client_name,
+            workflow_id=workflow_id,
+            organization_id=self.organization_id,
+            workflow_run_id=workflow_run_id,
+            channel_id=channel_id,
         )
-        # Mint the same capability token the carrier providers use, so ARI media
-        # survives TELEPHONY_WS_TOKEN_ENFORCE (the shared handler verifies every
-        # /ws connection, including /ws/ari). No-op unless a secret is configured.
-        ws_token = ws_auth.mint_ws_token(
-            workflow_id, self.organization_id, workflow_run_id
-        )
-        if ws_token:
-            vparams += f",token={ws_token}"
-        transport_data = f"v({vparams})"
-
-        params = {
-            "app": self.stasis_app_name,
-            "external_host": self.ws_client_name,
-            "format": "ulaw",
-            "transport": "websocket",
-            "encapsulation": "none",
-            "connection_type": "client",
-            "direction": "both",
-            "transport_data": transport_data,
-        }
-        if channel_id:
-            params["channelId"] = channel_id
 
         result = await self._ari_request(
             "POST", "/channels/externalMedia", params=params
@@ -1142,6 +1140,120 @@ class ARIConnection:
                 f"for channel {channel_id}: {e}"
             )
 
+    async def _ringing_call(
+        self,
+        *,
+        caller_channel_id: Optional[str] = None,
+        workflow_run_id: Optional[str] = None,
+    ) -> Optional["prewarm.PrewarmedCall"]:
+        """The call's media set up while ringing, if any; never fails an event."""
+        if not prewarm.prewarm_enabled():
+            return None
+        try:
+            if caller_channel_id is not None:
+                return await prewarm.for_caller(caller_channel_id)
+            return await prewarm.for_run(workflow_run_id)
+        except Exception as e:
+            logger.warning(
+                f"[ARI org={self.organization_id}] Could not read ringing state: {e}"
+            )
+            return None
+
+    async def _answer_prewarmed_call(
+        self,
+        caller_channel_id: str,
+        ringing_call: "prewarm.PrewarmedCall",
+        workflow_id: str,
+    ):
+        """Bridge an answered caller to the media set up while it rang."""
+        ext_channel_id = ringing_call.ext_channel_id
+        workflow_run_id = ringing_call.workflow_run_id
+        try:
+            await self._set_channel_run(caller_channel_id, workflow_run_id)
+            # Same persistence as on answer without prewarming: hangup and
+            # StasisEnd teardown read these.
+            await db_client.update_workflow_run(
+                run_id=int(workflow_run_id),
+                gathered_context={
+                    "ext_channel_id": ext_channel_id,
+                    "call_id": caller_channel_id,
+                },
+            )
+            await self._set_pending_bridge(
+                ext_channel_id, caller_channel_id, workflow_run_id, prewarmed=True
+            )
+            # The media normally entered Stasis while ringing; if it did not
+            # yet, its own StasisStart consumes the pending bridge.
+            if ext_channel_id in self._stasis_channels:
+                pending = await self._pop_pending_bridge(ext_channel_id)
+                if pending is not None:
+                    logger.info(
+                        f"[ARI org={self.organization_id}] Answered caller "
+                        f"{caller_channel_id} joins media set up while ringing "
+                        f"(ext {ext_channel_id}, run {workflow_run_id})"
+                    )
+                    await self._complete_bridge_after_ext_ready(ext_channel_id, pending)
+                return
+            logger.info(
+                f"[ARI org={self.organization_id}] Answered caller "
+                f"{caller_channel_id} waits for media set up while ringing "
+                f"(ext {ext_channel_id}, run {workflow_run_id})"
+            )
+            asyncio.create_task(
+                self._replace_missing_prewarmed_media(
+                    caller_channel_id, ringing_call, workflow_id
+                )
+            )
+        except Exception as e:
+            logger.error(
+                f"[ARI org={self.organization_id}] Error answering prewarmed call "
+                f"{caller_channel_id} (run {workflow_run_id}): {e}"
+            )
+
+    async def _replace_missing_prewarmed_media(
+        self,
+        caller_channel_id: str,
+        ringing_call: "prewarm.PrewarmedCall",
+        workflow_id: str,
+    ):
+        """Set up media on answer when the one prepared while ringing never came."""
+        await asyncio.sleep(_PREWARM_BRIDGE_GRACE_SECONDS)
+        if await self._pop_pending_bridge(ringing_call.ext_channel_id) is None:
+            return  # bridged in the meantime
+        logger.warning(
+            f"[ARI org={self.organization_id}] Media set up while ringing for run "
+            f"{ringing_call.workflow_run_id} never reached Stasis; setting it up now"
+        )
+        await self._drop_prewarmed_media(ringing_call)
+        await self._handle_stasis_start(
+            caller_channel_id, "Up", ringing_call.workflow_run_id, workflow_id
+        )
+
+    async def _discard_prewarmed_media(self, caller_channel_id: str):
+        """Tear down media set up for a caller that never answered."""
+        try:
+            ringing_call = await self._ringing_call(caller_channel_id=caller_channel_id)
+            if ringing_call is None:
+                return
+            logger.info(
+                f"[ARI org={self.organization_id}] Caller {caller_channel_id} was "
+                f"not answered; tearing down media set up while ringing "
+                f"(ext {ringing_call.ext_channel_id})"
+            )
+            await self._drop_prewarmed_media(ringing_call)
+        except Exception as e:
+            logger.warning(
+                f"[ARI org={self.organization_id}] Could not tear down media set up "
+                f"while ringing for {caller_channel_id}: {e}"
+            )
+
+    async def _drop_prewarmed_media(self, ringing_call: "prewarm.PrewarmedCall"):
+        # Unmap first: the channel's StasisEnd must not tear down the caller.
+        await prewarm.forget(ringing_call)
+        await self._delete_channel_run(ringing_call.ext_channel_id)
+        await self._delete_ext_channel(ringing_call.ext_channel_id)
+        await self._delete_channel(ringing_call.ext_channel_id)
+
     async def _complete_bridge_after_ext_ready(
         self, ext_channel_id: str, pending: dict
     ):
@@ -1171,6 +1283,13 @@ class ARIConnection:
                     "bridge_id": bridge_id,
                 },
             )
+            if pending.get("prewarmed"):
+                # Opens the pipeline's ring gate: the agent may speak now.
+                answered = prewarm.PrewarmedCall(
+                    caller_channel_id, ext_channel_id, str(workflow_run_id)
+                )
+                await prewarm.mark_bridged(answered)
+                await prewarm.forget(answered)
         except Exception as e:
             logger.error(
                 f"[ARI org={self.organization_id}] Error completing bridge for "
@@ -1184,6 +1303,19 @@ class ARIConnection:
         the bridge and both channels — like endConferenceOnExit.
         """
         try:
+            ringing_call = await self._ringing_call(workflow_run_id=workflow_run_id)
+            if ringing_call is not None and channel_id == ringing_call.ext_channel_id:
+                # Media set up while ringing went away before the answer. The
+                # caller keeps ringing; an answer sets media up the usual way.
+                logger.warning(
+                    f"[ARI org={self.organization_id}] Media set up while ringing "
+                    f"for run {workflow_run_id} ended before the answer"
+                )
+                await prewarm.forget(ringing_call)
+                await self._delete_channel_run(channel_id)
+                await self._delete_ext_channel(channel_id)
+                return
+
             # Release the org concurrency slot. Normally the pipeline's own
             # teardown does this when the ext media websocket closes, but if
             # the pipeline never started (caller hung up before external

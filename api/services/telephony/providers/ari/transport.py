@@ -26,8 +26,14 @@ async def create_transport(
     telephony_configuration_id: int | None = None,
     is_realtime: bool = False,
     channel_id: str,
+    ring_gate=None,
 ):
-    """Create a transport for Asterisk ARI connections."""
+    """Create a transport for Asterisk ARI connections.
+
+    With a ``ring_gate`` the media was set up while the phone rang: ending the
+    pipeline hangs up the caller only once it answered, so media that is torn
+    down or replaced never takes the call down with it.
+    """
     config = await load_credentials_for_transport(
         organization_id, telephony_configuration_id, expected_provider="ari"
     )
@@ -42,6 +48,14 @@ async def create_transport(
             f"Required: ari_endpoint, app_name, app_password"
         )
 
+    serializer_params = AsteriskFrameSerializer.InputParams(
+        asterisk_sample_rate=audio_config.transport_in_sample_rate,
+        sample_rate=audio_config.pipeline_sample_rate,
+        auto_hang_up=ring_gate is None,
+    )
+    if ring_gate is not None:
+        ring_gate.on_answer(lambda: setattr(serializer_params, "auto_hang_up", True))
+
     serializer = AsteriskFrameSerializer(
         channel_id=channel_id,
         ari_endpoint=ari_endpoint,
@@ -51,10 +65,7 @@ async def create_transport(
         hangup_strategy=ARIHangupStrategy(
             external_pbx_adapter=create_adapter(config.get("external_pbx"))
         ),
-        params=AsteriskFrameSerializer.InputParams(
-            asterisk_sample_rate=audio_config.transport_in_sample_rate,
-            sample_rate=audio_config.pipeline_sample_rate,
-        ),
+        params=serializer_params,
     )
 
     mixer = await build_audio_out_mixer(

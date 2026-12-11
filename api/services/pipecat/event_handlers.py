@@ -112,6 +112,7 @@ def register_event_handlers(
     call_events_session=None,
     include_transcript_end_timestamps: bool = False,
     answer_supervisor=None,
+    ring_gate=None,
 ):
     """Register all event handlers for transport and task events.
 
@@ -121,6 +122,9 @@ def register_event_handlers(
         run_model_configuration: The call-scoped configuration the run was
             authorized with; the first agent runs on it unless the fetch
             patches it.
+        ring_gate: Set when the media connected while the callee's phone was
+            still ringing. The first agent is prepared right away; the call
+            starts (recording, opening, answer supervision) once answered.
 
     Returns:
         In-memory recording buffers for use by other handlers.
@@ -195,6 +199,50 @@ def register_event_handlers(
         )
         return patched or run_model_configuration
 
+    def start_call_clock() -> None:
+        """Everything that measures the call from the moment it connects."""
+        engine.opening.deadline.arm()
+        if answer_supervisor is not None:
+            answer_supervisor.opening_deadline = engine.opening.deadline
+            answer_supervisor.arm()
+        asyncio.create_task(
+            _capture_call_event(
+                workflow_run_id, user_provider_id, PostHogEvent.CALL_STARTED
+            )
+        )
+
+    async def wait_for_answer() -> bool:
+        """Hold a call prepared while ringing until the callee answers."""
+        if not await engine.wait_for_generation_ready():
+            return False
+        logger.info(
+            f"Call ready while ringing; waiting for the answer (run {workflow_run_id})"
+        )
+        if not await ring_gate.wait_until_answered(engine.is_call_disposed):
+            if not engine.is_call_disposed():
+                engine.never_connected = True
+                logger.warning(
+                    f"Run {workflow_run_id} was not answered while its call was "
+                    "prepared; ending it"
+                )
+                await engine.end_call_with_reason(
+                    EndTaskReason.USER_HANGUP.value, abort_immediately=True
+                )
+            return False
+        logger.info(f"Call answered; starting the conversation (run {workflow_run_id})")
+        try:
+            if await db_client.mark_workflow_run_running(
+                workflow_run_id, organization_id
+            ):
+                logger.info(
+                    f"[run {workflow_run_id}] Set workflow run state to 'running'"
+                )
+        except Exception as e:
+            logger.error(f"Failed to mark run {workflow_run_id} running: {e}")
+        await audio_buffer.start_recording()
+        start_call_clock()
+        return not engine.is_call_disposed()
+
     async def maybe_trigger_initial_response():
         """Start the conversation after both pipeline_started and client_connected events.
 
@@ -210,15 +258,16 @@ def register_event_handlers(
         ):
             ready_state["initial_response_triggered"] = True
 
-            if answer_supervisor is not None:
-                answer_supervisor.opening_deadline = engine.opening.deadline
-                answer_supervisor.arm()
+            if ring_gate is None:
+                if answer_supervisor is not None:
+                    answer_supervisor.opening_deadline = engine.opening.deadline
+                    answer_supervisor.arm()
 
-            asyncio.create_task(
-                _capture_call_event(
-                    workflow_run_id, user_provider_id, PostHogEvent.CALL_STARTED
+                asyncio.create_task(
+                    _capture_call_event(
+                        workflow_run_id, user_provider_id, PostHogEvent.CALL_STARTED
+                    )
                 )
-            )
 
             fetched = await await_pre_call_fetch()
             # A hangup while ringing ends the call; there is nobody to open for.
@@ -249,6 +298,8 @@ def register_event_handlers(
             if engine.is_call_disposed():
                 return
             engine.begin_initial_agent_startup()
+            if ring_gate is not None and not await wait_for_answer():
+                return
             if answer_supervisor is not None:
                 await engine.handle_answer_supervision()
                 return
@@ -300,14 +351,17 @@ def register_event_handlers(
     @transport.event_handler("on_client_connected")
     async def on_client_connected(_transport, _participant):
         logger.debug("In on_client_connected callback handler")
-        engine.opening.deadline.arm()
-        await audio_buffer.start_recording()
+        if ring_gate is None:
+            engine.opening.deadline.arm()
+            await audio_buffer.start_recording()
         ready_state["client_connected"] = True
         await maybe_trigger_initial_response()
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(_transport, _participant):
         call_disposed = engine.is_call_disposed()
+        if ring_gate is not None and not await ring_gate.was_answered():
+            engine.never_connected = True
 
         logger.info(
             f"In on_client_disconnected callback handler. Call disposed: {call_disposed}"
@@ -426,6 +480,14 @@ def register_event_handlers(
         _frame: Frame,
     ):
         logger.debug("In on_pipeline_finished callback handler")
+
+        if ring_gate is not None and not await ring_gate.was_answered():
+            # Never answered: the unanswered-call path owns the run's outcome.
+            logger.info(
+                f"Call prepared while ringing ended unanswered (run {workflow_run_id})"
+            )
+            await engine.cleanup()
+            return
 
         # Count the final call outcome once, including agent-worker failures
         # that bypassed the funnel. Observer or persistence errors below must
