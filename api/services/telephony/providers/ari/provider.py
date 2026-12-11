@@ -644,7 +644,7 @@ class ARIProvider(TelephonyProvider):
     # ======== ARI-SPECIFIC METHODS ========
 
     async def hangup_channel(self, channel_id: str, reason: str = "normal") -> bool:
-        """Hang up an ARI channel."""
+        """Hang up an ARI channel. True once the channel is gone, already or now."""
         endpoint = f"{self.base_url}/channels/{channel_id}"
         params = {"reason_code": reason}
 
@@ -655,6 +655,9 @@ class ARIProvider(TelephonyProvider):
                 ) as response:
                     if response.status in (200, 204):
                         logger.info(f"[ARI] Channel {channel_id} hung up")
+                        return True
+                    if response.status == 404:
+                        logger.info(f"[ARI] Channel {channel_id} was already gone")
                         return True
                     else:
                         error = await response.text()

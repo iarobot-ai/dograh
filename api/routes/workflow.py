@@ -49,6 +49,7 @@ from api.services.mps_service_key_client import mps_service_key_client
 from api.services.posthog_tenant import capture_tenant_event
 from api.services.reports import generate_workflow_report_csv
 from api.services.storage import storage_fs
+from api.services.telephony.factory import get_telephony_provider_for_run
 from api.services.workflow.configuration_policy import (
     ExternalPBXConfigurationDisabledError,
     WorkflowConfigurationNotFoundError,
@@ -1627,6 +1628,47 @@ async def get_workflow_run(
         "logs": run.logs,
         "annotations": run.annotations,
     }
+
+
+class HangupWorkflowRunResponse(BaseModel):
+    workflow_run_id: int
+    status: Literal["hangup_requested", "already_ended"]
+
+
+@router.post("/{workflow_id}/runs/{run_id}/hangup")
+async def hangup_workflow_run(
+    workflow_id: int, run_id: int, user: UserModel = Depends(get_user)
+) -> HangupWorkflowRunResponse:
+    """Hang up a phone call that is ringing or in progress.
+
+    The run is finalized by the usual ARI events (ChannelDestroyed while
+    ringing, StasisEnd once connected), so its completion webhook still fires.
+    """
+    run = await db_client.get_workflow_run(
+        run_id, organization_id=user.selected_organization_id
+    )
+    if not run or run.workflow_id != workflow_id:
+        raise HTTPException(status_code=404, detail="Workflow run not found")
+
+    if run.is_completed:
+        return {"workflow_run_id": run.id, "status": "already_ended"}
+
+    if run.mode != WorkflowRunMode.ARI.value:
+        raise HTTPException(
+            status_code=409,
+            detail="Hanging up is only supported for ARI calls",
+        )
+
+    channel_id = (run.gathered_context or {}).get("call_id")
+    if not channel_id:
+        raise HTTPException(status_code=409, detail="The call has not started yet")
+
+    provider = await get_telephony_provider_for_run(run, user.selected_organization_id)
+    if not await provider.hangup_channel(channel_id):
+        raise HTTPException(status_code=502, detail="Could not hang up the call")
+
+    logger.info(f"Hangup requested for workflow run {run.id} channel={channel_id}")
+    return {"workflow_run_id": run.id, "status": "hangup_requested"}
 
 
 class WorkflowRunsResponse(BaseModel):
