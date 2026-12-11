@@ -362,7 +362,11 @@ async def run_pipeline_telephony(
         )
     finally:
         try:
-            await call_concurrency.unregister_active_call(workflow_run_id)
+            # Media set up while ringing that never carried an answer does not
+            # own the slot: the unanswered-call outcome, or the media that
+            # replaced it, releases it.
+            if ring_gate is None or ring_gate.answered:
+                await call_concurrency.unregister_active_call(workflow_run_id)
         finally:
             unregister_worker_active_call(workflow_run_id)
 

@@ -125,31 +125,37 @@ async def register(call: PrewarmedCall) -> None:
         await pipe.execute()
 
 
-async def for_caller(caller_channel_id: str) -> PrewarmedCall | None:
-    client = await _get_redis()
+async def for_caller(
+    caller_channel_id: str, *, client: aioredis.Redis | None = None
+) -> PrewarmedCall | None:
+    client = client or await _get_redis()
     return PrewarmedCall.from_json(
         await client.get(f"{_CALLER_KEY_PREFIX}{caller_channel_id}")
     )
 
 
-async def for_run(workflow_run_id: int | str) -> PrewarmedCall | None:
-    client = await _get_redis()
+async def for_run(
+    workflow_run_id: int | str, *, client: aioredis.Redis | None = None
+) -> PrewarmedCall | None:
+    client = client or await _get_redis()
     return PrewarmedCall.from_json(
         await client.get(f"{_RUN_KEY_PREFIX}{workflow_run_id}")
     )
 
 
-async def forget(call: PrewarmedCall) -> None:
+async def forget(call: PrewarmedCall, *, client: aioredis.Redis | None = None) -> None:
     """Drop the call's ringing state, so later events use the normal path."""
-    client = await _get_redis()
+    client = client or await _get_redis()
     await client.delete(
         f"{_RUN_KEY_PREFIX}{call.workflow_run_id}",
         f"{_CALLER_KEY_PREFIX}{call.caller_channel_id}",
     )
 
 
-async def mark_bridged(call: PrewarmedCall) -> None:
-    client = await _get_redis()
+async def mark_bridged(
+    call: PrewarmedCall, *, client: aioredis.Redis | None = None
+) -> None:
+    client = client or await _get_redis()
     await client.set(
         f"{_BRIDGED_KEY_PREFIX}{call.workflow_run_id}",
         call.to_json(),

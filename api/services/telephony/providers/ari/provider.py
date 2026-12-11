@@ -165,54 +165,63 @@ class ARIProvider(TelephonyProvider):
             await register_channel(channel_id, workflow_run_id)
             if ringing_call is not None:
                 ringing_call = await self._register_ringing_call(ringing_call)
-            async with session.post(
-                endpoint,
-                params=params,
-                auth=self._get_auth(),
-            ) as response:
-                response_text = await response.text()
+            try:
+                async with session.post(
+                    endpoint,
+                    params=params,
+                    auth=self._get_auth(),
+                ) as response:
+                    response_text = await response.text()
 
-                if response.status != 200:
-                    await unregister_channel(channel_id)
-                    if ringing_call is not None:
-                        await prewarm.forget(ringing_call)
-                    raise HTTPException(
-                        status_code=response.status,
-                        detail=f"Failed to create ARI channel: {response_text}",
-                    )
-
-                response_data = json.loads(response_text)
-
-                logger.info(
-                    f"[ARI] Channel created: {channel_id} "
-                    f"state={response_data.get('state')}"
-                )
-
-                if ringing_call is not None:
-                    task = asyncio.create_task(
-                        prewarm.start_external_media(
-                            ringing_call,
-                            base_url=self.base_url,
-                            auth=self._get_auth(),
-                            stasis_app_name=self.stasis_app_name,
-                            ws_client_name=self.ws_client_name,
-                            workflow_id=workflow_id,
-                            organization_id=organization_id,
+                    if response.status != 200:
+                        await unregister_channel(channel_id)
+                        raise HTTPException(
+                            status_code=response.status,
+                            detail=f"Failed to create ARI channel: {response_text}",
                         )
-                    )
-                    _background_tasks.add(task)
-                    task.add_done_callback(_background_tasks.discard)
 
-                return CallInitiationResult(
-                    call_id=channel_id,
-                    status=response_data.get("state", "created"),
-                    caller_number=from_number,
-                    provider_metadata={
-                        "call_id": channel_id,
-                        "channel_name": response_data.get("name", ""),
-                    },
-                    raw_response=response_data,
-                )
+                    response_data = json.loads(response_text)
+
+                    logger.info(
+                        f"[ARI] Channel created: {channel_id} "
+                        f"state={response_data.get('state')}"
+                    )
+
+                    if ringing_call is not None:
+                        task = asyncio.create_task(
+                            prewarm.start_external_media(
+                                ringing_call,
+                                base_url=self.base_url,
+                                auth=self._get_auth(),
+                                stasis_app_name=self.stasis_app_name,
+                                ws_client_name=self.ws_client_name,
+                                workflow_id=workflow_id,
+                                organization_id=organization_id,
+                            )
+                        )
+                        _background_tasks.add(task)
+                        task.add_done_callback(_background_tasks.discard)
+                    return CallInitiationResult(
+                        call_id=channel_id,
+                        status=response_data.get("state", "created"),
+                        caller_number=from_number,
+                        provider_metadata={
+                            "call_id": channel_id,
+                            "channel_name": response_data.get("name", ""),
+                        },
+                        raw_response=response_data,
+                    )
+            except Exception:
+                if ringing_call is not None:
+                    await self._forget_ringing_call(ringing_call)
+                raise
+
+    @staticmethod
+    async def _forget_ringing_call(call: "prewarm.PrewarmedCall") -> None:
+        try:
+            await prewarm.forget(call)
+        except Exception as e:
+            logger.warning(f"[ARI] Could not drop ringing state: {e}")
 
     @staticmethod
     async def _register_ringing_call(

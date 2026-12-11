@@ -169,6 +169,29 @@ async def test_media_failure_falls_back_to_setup_on_answer(
 
 
 @pytest.mark.asyncio
+async def test_originate_error_drops_the_ringing_state(monkeypatch, redis):
+    monkeypatch.setenv("ARI_PREWARM_ON_RING", "true")
+    session = MagicMock()
+    session.__aenter__.return_value = session
+    seen = {}
+
+    @asynccontextmanager
+    async def post(url, *, params, auth):
+        seen["caller"] = params["channelId"]
+        raise ConnectionError("asterisk unreachable")
+        yield  # pragma: no cover
+
+    session.post.side_effect = post
+    provider = make_provider(monkeypatch, session)
+
+    with pytest.raises(ConnectionError):
+        await originate_with(provider)
+
+    assert await prewarm.for_caller(seen["caller"]) is None
+    assert await prewarm.for_run(RUN_ID) is None
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize(
     "flag,kwargs",
     [("", {}), ("true", {"organization_id": None})],
@@ -380,9 +403,14 @@ async def test_media_lost_while_ringing_does_not_hang_up_the_caller(
 
 
 @pytest.mark.asyncio
-async def test_with_the_flag_off_ringing_state_is_ignored(connection, monkeypatch):
+async def test_the_recorded_ringing_state_decides_even_with_the_flag_off_here(
+    connection, monkeypatch
+):
+    # The originating process set the call up while ringing; this process must
+    # follow it even if its own setting differs, or the call would get two media.
     call = ringing_call()
     await register_ringing(call)
+    await connection._handle_event(stasis_start(call.ext_channel_id))
     monkeypatch.setenv("ARI_PREWARM_ON_RING", "false")
 
     await connection._handle_event(
@@ -390,8 +418,100 @@ async def test_with_the_flag_off_ringing_state_is_ignored(connection, monkeypatc
     )
     await settle()
 
-    connection._handle_stasis_start.assert_awaited_once()
-    connection._create_bridge_and_add_channels.assert_not_awaited()
+    connection._handle_stasis_start.assert_not_awaited()
+    connection._create_bridge_and_add_channels.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_without_ringing_state_the_answer_sets_media_up_as_before(connection):
+    await connection._handle_event(stasis_start("dograh-call-9", args=CALLER_ARGS))
+    await settle()
+
+    connection._handle_stasis_start.assert_awaited_once_with(
+        "dograh-call-9", "Up", str(RUN_ID), str(WORKFLOW_ID)
+    )
+
+
+@pytest.mark.asyncio
+async def test_caller_gone_during_the_grace_gets_no_new_media(connection, monkeypatch):
+    monkeypatch.setattr(ari_manager, "_PREWARM_BRIDGE_GRACE_SECONDS", 0.05)
+    call = ringing_call()
+    await register_ringing(call)
+    await connection._handle_event(
+        stasis_start(call.caller_channel_id, args=CALLER_ARGS)
+    )
+    await settle()
+    connection._stasis_channels.discard(call.caller_channel_id)
+    await asyncio.sleep(0.1)
+
+    connection._delete_channel.assert_awaited_once_with(call.ext_channel_id)
+    connection._handle_stasis_start.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_failed_bridge_sets_media_up_again(connection):
+    connection._create_bridge_and_add_channels.return_value = None
+    call = ringing_call()
+    await register_ringing(call)
+    await connection._handle_event(stasis_start(call.ext_channel_id))
+
+    await connection._handle_event(
+        stasis_start(call.caller_channel_id, args=CALLER_ARGS)
+    )
+    await settle()
+
+    assert await prewarm.bridged_call(RUN_ID) is None
+    connection._delete_channel.assert_awaited_once_with(call.ext_channel_id)
+    connection._handle_stasis_start.assert_awaited_once_with(
+        call.caller_channel_id, "Up", str(RUN_ID), str(WORKFLOW_ID)
+    )
+
+
+@pytest.mark.asyncio
+async def test_ringing_media_destroyed_keeps_the_call_slot(connection, monkeypatch):
+    call = ringing_call()
+    await register_ringing(call)
+    release = AsyncMock()
+    monkeypatch.setattr(
+        ari_manager.call_concurrency, "release_workflow_run_slot", release
+    )
+    connection.db.get_workflow_run = AsyncMock()
+
+    await connection._release_destroyed_channel(
+        call.ext_channel_id, 16, "Normal Clearing", entered_stasis=True
+    )
+
+    release.assert_not_awaited()
+    connection.db.get_workflow_run.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answered", [False, True])
+async def test_media_pipeline_releases_the_slot_only_once_answered(
+    monkeypatch, answered
+):
+    from api.services.pipecat import run_pipeline
+
+    monkeypatch.setattr(run_pipeline, "_run_pipeline_telephony_impl", AsyncMock())
+    unregister = AsyncMock()
+    monkeypatch.setattr(
+        run_pipeline.call_concurrency, "unregister_active_call", unregister
+    )
+    gate = prewarm.RingGate(ringing_call())
+    gate.answered = answered
+
+    await run_pipeline.run_pipeline_telephony(
+        SimpleNamespace(),
+        provider_name="ari",
+        workflow_id=WORKFLOW_ID,
+        workflow_run_id=RUN_ID,
+        organization_id=ORG_ID,
+        call_id="dograh-call-1",
+        transport_kwargs={},
+        ring_gate=gate,
+    )
+
+    assert unregister.await_count == (1 if answered else 0)
 
 
 @pytest.mark.asyncio
